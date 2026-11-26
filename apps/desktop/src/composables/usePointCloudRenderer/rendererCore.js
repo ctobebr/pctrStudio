@@ -3,10 +3,15 @@
  * - 去掉 vant toast / logger 依赖
  * - 新增 addPointsFromArrays：批量写入 Float32Array（避免百万级中间对象）
  * - 新增 fitCameraToBounds：按包围盒自适应俯视相机（手机端为固定 80m 高度）
+ * - 交互调优：移除滚转阻尼回正（松手即停），修复轨迹球帧间丢步导致的旋转偏慢
  */
 import * as THREE from 'three'
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls'
+import { TrackballControls } from 'three/examples/jsm/controls/TrackballControls'
 import { ViewHelper } from 'three/examples/jsm/helpers/ViewHelper'
+
+// 旋转速度增益：π·(宽/高) 是与 OrbitControls 对齐的基准，实测仍偏慢，
+// 按用户反馈统一乘 1.5（360° 约需 1/3 屏宽的拖距）
+const ROTATE_SPEED_GAIN = 1.5
 
 export function createRendererCore({ container, config, bufferManager, colorCalculator }) {
   let scene = null
@@ -26,6 +31,9 @@ export function createRendererCore({ container, config, bufferManager, colorCalc
   let frameInterval = 1000 / targetFps
   let needsRender = true
   let onError = () => {}
+
+  // 轴球动画结束后的 up 同步用临时向量
+  const _upSyncEye = new THREE.Vector3()
 
   function init() {
     const pixelRatio = Math.min(window.devicePixelRatio, config.pixelRatioMax)
@@ -73,23 +81,58 @@ export function createRendererCore({ container, config, bufferManager, colorCalc
     viewHelper = new ViewHelper(camera, renderer.domElement)
     viewHelper.setLabels('X', 'Y', 'Z')
 
-    // 命中检测必须先于 OrbitControls 注册：命中轴球时用 stopImmediatePropagation
+    // 命中检测必须先于控制器注册：命中轴球时用 stopImmediatePropagation
     // 拦下事件，避免同一拖拽同时触发视角旋转
     renderer.domElement.addEventListener('pointerdown', onViewHelperPointerDown)
 
-    controls = new OrbitControls(camera, renderer.domElement)
-    controls.enableDamping = true
-    controls.dampingFactor = 0.1
-    controls.screenSpacePanning = true
-    controls.enableZoom = true
-    controls.enablePan = true
+    // 轨迹球控制（TrackballControls）：拖拽即连续旋转，俯仰可越过极点继续转，
+    // 实现水平/垂直任意方向 360° 旋转；OrbitControls 的球坐标模型在极点处
+    // 数学退化，垂直方向最多只能 180°，无法满足"无限旋转"需求。
+    // 取舍：原生轨迹球旋转会带动相机 up（滚转），地平线可能随旋转倾斜——
+    // "地平线恒水平"与"越过极点无限旋转"数学上不可兼得（毛球定理），
+    // 点"重置视角"即可恢复水平
+    controls = new TrackballControls(camera, renderer.domElement)
+    syncRotateSpeed() // 速度按当前宽高比标定并乘增益，见 syncRotateSpeed 注释
+    controls.zoomSpeed = 1.0
+    controls.panSpeed = 2.0 // 默认 0.3 手感过慢，对齐原 OrbitControls 的平移速度
+    // 静态模式：拖多少转多少，松手即停。默认的 dynamicDamping 会保留 18°+ 的
+    // 惯性过冲——俯视姿态轻拖即翻过水平视角，网格从"立起的地板"变成"倒扣的
+    // 天花板"，体感"网格转上去又突然掉下来"，且松手后画面仍自转，无法精确停位
+    controls.staticMoving = true
     controls.minDistance = 0.5
     controls.maxDistance = 500
-    // 垂直方向放开到完整球面（0~π），允许从正上方转到正下方，实现垂直 360° 旋转
-    controls.maxPolarAngle = Math.PI
+    controls.keys = [] // 关闭 A/S/D 键盘组合模式，避免在输入框打字后误触切换拖拽行为
     controls.addEventListener('change', () => {
       markNeedsRender()
     })
+
+    // 垂直灵敏度对齐水平：轨迹球把 x/y 像素位移按同一比例（2/宽度）归一，
+    // 两轴换算一致；但"从屏幕中心拖到边缘"的垂直行程只有水平的一半左右
+    // （宽屏更悬殊），体感垂直明显更慢。给 y 乘以宽高比，使两轴"中心拖到
+    // 边缘"的旋转角一致；实时读取容器尺寸，窗口变化自动跟随
+    const baseGetMouseOnCircle = controls._getMouseOnCircle.bind(controls)
+    controls._getMouseOnCircle = (pageX, pageY) => {
+      const v = baseGetMouseOnCircle(pageX, pageY)
+      if (container.clientHeight > 0) {
+        v.y *= container.clientWidth / container.clientHeight
+      }
+      return v
+    }
+
+    // 拖拽位移帧间累积：原生 onMouseMove 在每个 pointermove 都把 _movePrev
+    // 重置为 _moveCurr，一帧内到达的多个事件只剩最后一个位移——鼠标上报率
+    // 高于帧率（常见 125Hz+）时大部分拖拽位移被丢弃，旋转显著偏慢。改为只
+    // 推进 _moveCurr，update() 时一次性应用 _moveCurr-_movePrev 的全部累积
+    // 位移（字面量对应 TrackballControls 内部 _STATE：0=ROTATE，-1=NONE）
+    const baseOnMouseMove = controls._onMouseMove.bind(controls)
+    controls._onMouseMove = (event) => {
+      const state = controls.keyState !== -1 ? controls.keyState : controls.state
+      if (state === 0 && !controls.noRotate) {
+        controls._moveCurr.copy(controls._getMouseOnCircle(event.pageX, event.pageY))
+        return
+      }
+      baseOnMouseMove(event)
+    }
 
     // 共享引用：点击轴球切换视角时，以当前轨道目标点为轴心
     viewHelper.center = controls.target
@@ -103,6 +146,16 @@ export function createRendererCore({ container, config, bufferManager, colorCalc
       event.stopImmediatePropagation()
       markNeedsRender()
     }
+  }
+
+  // —— 旋转速度校准 ——
+  // 轨迹球把拖拽位移按 2/宽度 归一（y 轴另乘宽高比拉平两轴行程），满屏拖拽
+  // = 2 单位 = 2·rotateSpeed 弧度。π·(宽/高) 为与 OrbitControls 对齐的基准，
+  // 实测仍偏慢，统一乘 ROTATE_SPEED_GAIN 加快。
+  // 窗口尺寸变化时宽高比改变，需在 onResize 中重新调用
+  function syncRotateSpeed() {
+    if (!controls || container.clientHeight <= 0) return
+    controls.rotateSpeed = ROTATE_SPEED_GAIN * Math.PI * (container.clientWidth / container.clientHeight)
   }
 
   function addPoints(newPoints) {
@@ -231,6 +284,7 @@ export function createRendererCore({ container, config, bufferManager, colorCalc
     const dist = Math.max(span * 1.4, sizeY * 2, 5)
 
     camera.position.set(cx, cy + dist, cz + dist * 0.02)
+    camera.up.set(0, 1, 0) // 复位滚转，保证自适应后地平线水平
     controls.target.set(cx, cy, cz)
     controls.minDistance = 0.5
     controls.maxDistance = dist * 5
@@ -312,9 +366,25 @@ export function createRendererCore({ container, config, bufferManager, colorCalc
         }
         return
       }
-      if (controls) controls.update()
+      if (controls) {
+        controls.update()
+      }
       if (viewHelper && viewHelper.animating) {
         viewHelper.update(delta)
+        if (!viewHelper.animating) {
+          // 轴球动画直接写 camera.quaternion，结束后把 up 同步为实际姿态，
+          // 否则下一次拖拽按旧 up 计算轨迹球旋转轴会偏斜。正俯/仰视姿态下
+          // up 会与视线平行退化，用世界轴在视线垂直平面上的投影兜底
+          camera.up.set(0, 1, 0).applyQuaternion(camera.quaternion)
+          _upSyncEye.copy(camera.position).sub(controls.target).normalize()
+          if (Math.abs(camera.up.dot(_upSyncEye)) > 0.999) {
+            camera.up.set(1, 0, 0).addScaledVector(_upSyncEye, -_upSyncEye.x)
+            if (camera.up.lengthSq() < 1e-8) {
+              camera.up.set(0, 0, 1).addScaledVector(_upSyncEye, -_upSyncEye.z)
+            }
+            camera.up.normalize()
+          }
+        }
         markNeedsRender() // 导航轴视角动画期间持续重绘，动画结束后自动停止
       }
       if (needsRender) {
@@ -340,6 +410,11 @@ export function createRendererCore({ container, config, bufferManager, colorCalc
     camera.aspect = container.clientWidth / container.clientHeight
     camera.updateProjectionMatrix()
     renderer.setSize(container.clientWidth, container.clientHeight)
+    // 轨迹球依赖容器矩形映射拖拽坐标，尺寸变化后必须刷新；旋转速度系数按宽高比换算，需同步重算
+    if (controls) {
+      controls.handleResize()
+      syncRotateSpeed()
+    }
     markNeedsRender()
   }
 

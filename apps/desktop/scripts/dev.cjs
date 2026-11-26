@@ -4,7 +4,8 @@ const http = require('http')
 const path = require('path')
 
 const root = path.resolve(__dirname, '..')
-const PORT = 5173
+// 专属端口：避免与其它 vite 项目（默认 5173）冲突导致 Electron 加载错页面（黑屏）
+const PORT = 5273
 
 function waitPort(port, timeoutMs = 60000) {
   const started = Date.now()

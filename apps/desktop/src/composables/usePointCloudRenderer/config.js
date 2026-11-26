@@ -20,7 +20,8 @@ export const DEFAULT_RENDERER_CONFIG = Object.freeze({
   maxPoints: 20_000_000,
   // 初始容量 1000 万（约 240MB）：画布挂载即预分配，空画布不必占满上限；超出时按 1.5× 增长
   initialCapacity: 10_000_000,
-  targetFps: 30,
+  // 交互帧率上限：30Hz 下拖拽旋转跟手性差；60 仅是上限，重负载时实际帧率自适应下降
+  targetFps: 60,
   pixelRatioMax: 2,
   cameraFov: 70,
   pointSize: POINT_SIZE_LIMITS.default,
