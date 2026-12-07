@@ -7,6 +7,7 @@ const { PATHS } = require('./paths.cjs')
 const DEFAULTS = {
   gpdExePath: '',
   workspacePath: PATHS.WORKSPACE,
+  tourDataPath: '', // 全景漫游真实数据包目录（tour.json 所在，首次进入漫游页时选择）
 }
 
 function loadSettings() {

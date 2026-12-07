@@ -1,0 +1,38 @@
+{
+  "directed": false,
+  "connections": {
+    "Batch_000": [
+      "Batch_001",
+      "Batch_006"
+    ],
+    "Batch_001": [
+      "Batch_000",
+      "Batch_002",
+      "Batch_007"
+    ],
+    "Batch_002": [
+      "Batch_001",
+      "Batch_003",
+      "Batch_007"
+    ],
+    "Batch_003": [
+      "Batch_002"
+    ],
+    "Batch_005": [
+      "Batch_006",
+      "Batch_007"
+    ],
+    "Batch_006": [
+      "Batch_000",
+      "Batch_005",
+      "Batch_007"
+    ],
+    "Batch_007": [
+      "Batch_001",
+      "Batch_002",
+      "Batch_005",
+      "Batch_006"
+    ]
+  },
+  "classification": "depth-visibility candidates; not verified walking paths"
+}

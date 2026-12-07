@@ -1,0 +1,32 @@
+<!doctype html><meta charset="utf-8"><title>七站全景浏览</title>
+<style>body{margin:0;background:#18212b;color:white;font:15px sans-serif}canvas{width:100vw;height:100vh;display:block;touch-action:none}#bar{position:fixed;top:12px;left:12px;background:#14202ddd;padding:12px;border-radius:8px}button,select{padding:8px;margin:3px}#markers{position:fixed;inset:0;pointer-events:none}.pin{position:absolute;pointer-events:auto;border:3px solid white;border-radius:50%;background:#1768a9bb;color:white;transform:translate(-50%,-50%);cursor:pointer}#plan{position:fixed;right:12px;bottom:12px;width:360px;max-height:45vh;object-fit:contain;background:white}#message{max-width:500px}</style>
+<canvas id="view"></canvas><div id="markers"></div><div id="bar"><select id="stations"></select><button id="map">平面图</button><div id="message">拖动环视 · 滚轮缩放 · 点击地面站点切换</div></div><img id="plan" src="floorplan.png">
+<script type="module">
+const canvas=document.querySelector('#view'), gl=canvas.getContext('webgl');
+const message=document.querySelector('#message');
+function shader(type, source){const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s}
+const program=gl.createProgram();
+gl.attachShader(program,shader(gl.VERTEX_SHADER,`attribute vec2 p; varying vec2 uv; void main(){uv=p;gl_Position=vec4(p,0.,1.);}`));
+gl.attachShader(program,shader(gl.FRAGMENT_SHADER,`precision highp float;varying vec2 uv;uniform sampler2D photo;uniform mat3 local;uniform vec3 forward,right,up;uniform float aspect,scale;void main(){vec3 ray=normalize(local*(forward+right*uv.x*aspect*scale+up*uv.y*scale));vec2 q=vec2(atan(ray.y,ray.x)/6.28318530718+.5,.5+asin(clamp(ray.z,-1.,1.))/3.14159265359);gl_FragColor=texture2D(photo,q);}`));
+gl.linkProgram(program);if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));gl.useProgram(program);
+const buffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,-1,1,1,-1,1,1]),gl.STATIC_DRAW);
+const attr=gl.getAttribLocation(program,'p');gl.enableVertexAttribArray(attr);gl.vertexAttribPointer(attr,2,gl.FLOAT,false,0,0);
+const uniforms=Object.fromEntries(['photo','local','forward','right','up','aspect','scale'].map(k=>[k,gl.getUniformLocation(program,k)]));
+const data=await fetch('tour.json').then(r=>r.json());let current,yaw=0,pitch=0,fov=75,pins=[],loading=0;
+const quality=document.createElement('div');quality.textContent='定位状态：'+(data.status.registration||data.status)+' / '+(data.status.bundle||'');document.querySelector('#bar').append(quality);
+const select=document.querySelector('#stations');for(const s of data.scenes){const o=document.createElement('option');o.value=s.id;o.textContent=s.name;select.append(o)}
+const textures=new Map();
+async function move(id){const serial=++loading,s=data.scenes.find(s=>s.id===id);message.textContent='加载 '+id;
+if(!textures.has(id)){const image=new Image();image.src=s.panorama;await image.decode();if(image.width>gl.getParameter(gl.MAX_TEXTURE_SIZE))throw Error('当前 GPU 不支持该全景尺寸');const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,image);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);textures.set(id,t)}
+if(serial!==loading)return;current=s;select.value=id;gl.bindTexture(gl.TEXTURE_2D,textures.get(id));gl.uniformMatrix3fv(uniforms.local,false,new Float32Array(s.rotation.flat()));
+document.querySelector('#markers').replaceChildren();pins=[];for(const target of data.scenes){if(!data.connections[id].includes(target.id))continue;const b=document.createElement('button');b.className='pin';b.textContent=target.id.replace('Batch_','');b.title=target.id;b.onclick=()=>move(target.id).catch(showError);document.querySelector('#markers').append(b);pins.push([b,target])}
+message.textContent='拖动环视 · 滚轮缩放 · 点击地面站点切换（连通关系待现场确认）';window.tourViewer={data,current:()=>current,move,setView:(y,p)=>{yaw=y;pitch=p}};
+}
+function showError(e){message.textContent=e.message;console.error(e)}
+select.onchange=()=>move(select.value).catch(showError);document.querySelector('#map').onclick=()=>{const p=document.querySelector('#plan');p.hidden=!p.hidden};
+let drag=null;canvas.onpointerdown=e=>{drag=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId)};canvas.onpointerup=()=>drag=null;canvas.onpointermove=e=>{if(!drag)return;yaw-=(e.clientX-drag[0])*.004;pitch=Math.max(-1.5,Math.min(1.5,pitch+(e.clientY-drag[1])*.004));drag=[e.clientX,e.clientY]};canvas.onwheel=e=>{e.preventDefault();fov=Math.max(35,Math.min(100,fov+e.deltaY*.03))};
+const dot=(a,b)=>a.reduce((v,x,i)=>v+x*b[i],0);
+function render(){const w=innerWidth,h=innerHeight;canvas.width=w;canvas.height=h;gl.viewport(0,0,w,h);const c=Math.cos(pitch),f=[c*Math.cos(yaw),Math.sin(pitch),c*Math.sin(yaw)],r=[-Math.sin(yaw),0,Math.cos(yaw)],u=[-Math.sin(pitch)*Math.cos(yaw),c,-Math.sin(pitch)*Math.sin(yaw)],scale=Math.tan(fov*Math.PI/360);for(const [key,v] of [['forward',f],['right',r],['up',u]])gl.uniform3fv(uniforms[key],v);gl.uniform1f(uniforms.aspect,w/h);gl.uniform1f(uniforms.scale,scale);gl.drawArrays(gl.TRIANGLES,0,6);
+if(current)for(const [b,t] of pins){const delta=t.marker.map((v,i)=>v-current.position[i]);delta[1]+=.03;const z=dot(delta,f),x=dot(delta,r)/(z*scale*w/h),y=dot(delta,u)/(z*scale);b.hidden=z<=0||Math.abs(x)>1||Math.abs(y)>1;if(!b.hidden){b.style.left=(x+1)*w/2+'px';b.style.top=(1-y)*h/2+'px'}}requestAnimationFrame(render)}
+move(data.scenes[0].id).catch(showError);render();
+</script>

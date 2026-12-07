@@ -11,6 +11,7 @@
       <div class="wb-actions">
         <button class="btn" :disabled="!project" @click="openDataDir">打开数据目录</button>
         <button class="btn" :disabled="!project || running" @click="rescan">重新扫描</button>
+        <button class="btn" :disabled="!project" @click="enterTour">全景漫游</button>
         <button v-if="!running" class="btn primary" :disabled="!project" @click="run">运行算法</button>
         <button v-else class="btn danger" @click="cancelRun">取消</button>
       </div>
@@ -348,6 +349,11 @@ async function rescan() {
 
 function goHome() {
   router.push({ name: 'home' })
+}
+
+// 进入全景漫游沉浸页（现阶段为内置演示数据，真实 tour 数据接入后按项目落位）
+function enterTour() {
+  router.push({ name: 'tour', params: { id: props.id } })
 }
 
 function openDataDir() {

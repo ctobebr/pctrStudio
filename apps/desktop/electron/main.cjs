@@ -1,5 +1,6 @@
 const { app, BrowserWindow, ipcMain, dialog, protocol, net, shell } = require('electron')
 const path = require('path')
+const fs = require('fs')
 const { pathToFileURL } = require('url')
 const { loadSettings, saveSettings } = require('./services/settings.cjs')
 const projectStore = require('./services/projectStore.cjs')
@@ -8,6 +9,11 @@ const { parsePointCloudFile } = require('./services/plyIO.cjs')
 const { scanTree } = require('./services/artifactScanner.cjs')
 
 let mainWindow = null
+
+// dev 模式开放 CDP 远程调试端口（自动化测试/排查用，打包后不生效）
+if (process.env.ELECTRON_START_URL) {
+  app.commandLine.appendSwitch('remote-debugging-port', '9222')
+}
 
 // localfile:// 协议：渲染进程访问本地图片（全景照片）
 protocol.registerSchemesAsPrivileged([
@@ -33,6 +39,13 @@ function createWindow() {
   })
   mainWindow.on('closed', () => {
     mainWindow = null
+  })
+  // 全屏状态推送给渲染层（漫游页 F11/ESC 分级退出依赖此同步）
+  mainWindow.on('enter-full-screen', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('window:fullscreen-state', true)
+  })
+  mainWindow.on('leave-full-screen', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('window:fullscreen-state', false)
   })
   // 渲染进程 console 转发到终端：打包环境无 DevTools 时的关键排查手段
   mainWindow.webContents.on('console-message', (_e, level, message, line, sourceId) => {
@@ -110,6 +123,58 @@ function registerIpc() {
     const cloud = await parsePointCloudFile(filePath)
     return { ...cloud, filePath }
   })
+
+  // 全景漫游：内置演示数据根目录（resources/tour-demo 为临时调试数据，
+  // 真实 tour.json 数据包接入调试完成后整体删除，不随应用分发）
+  ipcMain.handle('tour:load-demo', () => {
+    const demoRoot = path.join(__dirname, '..', 'resources', 'tour-demo')
+    const required = [
+      path.join(demoRoot, 'models', 'jimu.glb'),
+      path.join(demoRoot, 'marker_ring.png'),
+    ]
+    for (const p of required) {
+      if (!fs.existsSync(p)) {
+        throw new Error(`演示数据缺失：${p}`)
+      }
+    }
+    return { rootPath: demoRoot }
+  })
+
+  // 全景漫游：真实数据包目录（含 tour.json）。首次进入漫游页弹目录选择框，
+  // 选中后持久化到 settings（userData），此后静默复用；用户取消返回 null（渲染层回退演示数据）
+  ipcMain.handle('tour:load-data', async () => {
+    const hasManifest = (dir) => dir && fs.existsSync(path.join(dir, 'tour.json'))
+    let dir = loadSettings().tourDataPath
+    if (!hasManifest(dir)) {
+      const r = await dialog.showOpenDialog(mainWindow, {
+        title: '选择全景漫游数据目录（须包含 tour.json）',
+        properties: ['openDirectory'],
+      })
+      if (r.canceled || !r.filePaths[0]) return null
+      dir = r.filePaths[0]
+      if (!hasManifest(dir)) throw new Error(`所选目录不含 tour.json：${dir}`)
+      saveSettings({ tourDataPath: dir })
+    }
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'tour.json'), 'utf8'))
+    // 锚点环贴图：应用自带常驻资源（不随数据包走，演示包下线后仍可用）
+    const markerRingPath = path.join(__dirname, '..', 'resources', 'tour', 'marker_ring.png')
+    if (!fs.existsSync(markerRingPath)) throw new Error(`锚点环贴图缺失：${markerRingPath}`)
+    // 户型俯视图（可选）：数据包根目录 floorplan.png，户型视角无 glb 沙盘时的底图
+    const floorPlanPath = path.join(dir, 'floorplan.png')
+    return {
+      rootPath: dir,
+      manifest,
+      markerRingPath,
+      floorPlanPath: fs.existsSync(floorPlanPath) ? floorPlanPath : null,
+    }
+  })
+
+  // 窗口系统全屏（漫游页 F11/ESC 分级退出）
+  ipcMain.handle('window:set-fullscreen', (_e, flag) => {
+    mainWindow?.setFullScreen(Boolean(flag))
+    return mainWindow?.isFullScreen() ?? false
+  })
+  ipcMain.handle('window:is-fullscreen', () => mainWindow?.isFullScreen() ?? false)
 }
 
 app.whenReady().then(() => {
