@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('ptcrApi', {
   removeProject: (projectId, removeData) => ipcRenderer.invoke('projects:remove', projectId, removeData),
   rescanProject: (projectId) => ipcRenderer.invoke('projects:rescan', projectId),
   scanTree: (projectId) => ipcRenderer.invoke('projects:tree', projectId),
+  loadTour: (projectId, selection) => ipcRenderer.invoke('projects:load-tour', projectId, selection),
 
   runPipeline: (opts) => ipcRenderer.invoke('pipeline:run', opts),
   cancelPipeline: () => ipcRenderer.invoke('pipeline:cancel'),

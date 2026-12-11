@@ -3,15 +3,19 @@
  * - 去掉 vant toast / logger 依赖
  * - 新增 addPointsFromArrays：批量写入 Float32Array（避免百万级中间对象）
  * - 新增 fitCameraToBounds：按包围盒自适应俯视相机（手机端为固定 80m 高度）
- * - 交互调优：移除滚转阻尼回正（松手即停），修复轨迹球帧间丢步导致的旋转偏慢
+ * - 点云相机支持越过极点的自由拖拽和固定世界轴旋转
  */
 import * as THREE from 'three'
 import { TrackballControls } from 'three/examples/jsm/controls/TrackballControls'
 import { ViewHelper } from 'three/examples/jsm/helpers/ViewHelper'
 
-// 旋转速度增益：π·(宽/高) 是与 OrbitControls 对齐的基准，实测仍偏慢，
-// 按用户反馈统一乘 1.5（360° 约需 1/3 屏宽的拖距）
-const ROTATE_SPEED_GAIN = 1.5
+// Drag 65% of the canvas width or height for a complete turn.
+const TURN_PER_FRACTION = 2 * Math.PI / 0.65
+const WORLD_AXES = {
+  x: new THREE.Vector3(1, 0, 0),
+  y: new THREE.Vector3(0, 1, 0),
+  z: new THREE.Vector3(0, 0, 1),
+}
 
 export function createRendererCore({ container, config, bufferManager, colorCalculator }) {
   let scene = null
@@ -34,6 +38,11 @@ export function createRendererCore({ container, config, bufferManager, colorCalc
 
   // 轴球动画结束后的 up 同步用临时向量
   const _upSyncEye = new THREE.Vector3()
+  const rotation = new THREE.Quaternion()
+  const dragAxis = new THREE.Vector3()
+  const cameraOffset = new THREE.Vector3()
+  let rotationAxis = 'free'
+  let rotationDrag = null
 
   function init() {
     const pixelRatio = Math.min(window.devicePixelRatio, config.pixelRatioMax)
@@ -81,18 +90,15 @@ export function createRendererCore({ container, config, bufferManager, colorCalc
     viewHelper = new ViewHelper(camera, renderer.domElement)
     viewHelper.setLabels('X', 'Y', 'Z')
 
-    // 命中检测必须先于控制器注册：命中轴球时用 stopImmediatePropagation
-    // 拦下事件，避免同一拖拽同时触发视角旋转
-    renderer.domElement.addEventListener('pointerdown', onViewHelperPointerDown)
-
-    // 轨迹球控制（TrackballControls）：拖拽即连续旋转，俯仰可越过极点继续转，
-    // 实现水平/垂直任意方向 360° 旋转；OrbitControls 的球坐标模型在极点处
-    // 数学退化，垂直方向最多只能 180°，无法满足"无限旋转"需求。
-    // 取舍：原生轨迹球旋转会带动相机 up（滚转），地平线可能随旋转倾斜——
-    // "地平线恒水平"与"越过极点无限旋转"数学上不可兼得（毛球定理），
-    // 点"重置视角"即可恢复水平
-    controls = new TrackballControls(camera, renderer.domElement)
-    syncRotateSpeed() // 速度按当前宽高比标定并乘增益，见 syncRotateSpeed 注释
+    // Handle navigation-cube clicks and primary mouse drags before TrackballControls.
+    // TrackballControls continues to handle zoom, pan and touch in free mode.
+    const canvas = renderer.domElement
+    canvas.addEventListener('pointerdown', onRotationStart)
+    canvas.addEventListener('pointermove', onRotationMove)
+    canvas.addEventListener('pointerup', onRotationEnd)
+    canvas.addEventListener('pointercancel', onRotationEnd)
+    canvas.addEventListener('lostpointercapture', onRotationEnd)
+    controls = new TrackballControls(camera, canvas)
     controls.zoomSpeed = 1.0
     controls.panSpeed = 2.0 // 默认 0.3 手感过慢，对齐原 OrbitControls 的平移速度
     // 静态模式：拖多少转多少，松手即停。默认的 dynamicDamping 会保留 18°+ 的
@@ -106,56 +112,58 @@ export function createRendererCore({ container, config, bufferManager, colorCalc
       markNeedsRender()
     })
 
-    // 垂直灵敏度对齐水平：轨迹球把 x/y 像素位移按同一比例（2/宽度）归一，
-    // 两轴换算一致；但"从屏幕中心拖到边缘"的垂直行程只有水平的一半左右
-    // （宽屏更悬殊），体感垂直明显更慢。给 y 乘以宽高比，使两轴"中心拖到
-    // 边缘"的旋转角一致；实时读取容器尺寸，窗口变化自动跟随
-    const baseGetMouseOnCircle = controls._getMouseOnCircle.bind(controls)
-    controls._getMouseOnCircle = (pageX, pageY) => {
-      const v = baseGetMouseOnCircle(pageX, pageY)
-      if (container.clientHeight > 0) {
-        v.y *= container.clientWidth / container.clientHeight
-      }
-      return v
-    }
-
-    // 拖拽位移帧间累积：原生 onMouseMove 在每个 pointermove 都把 _movePrev
-    // 重置为 _moveCurr，一帧内到达的多个事件只剩最后一个位移——鼠标上报率
-    // 高于帧率（常见 125Hz+）时大部分拖拽位移被丢弃，旋转显著偏慢。改为只
-    // 推进 _moveCurr，update() 时一次性应用 _moveCurr-_movePrev 的全部累积
-    // 位移（字面量对应 TrackballControls 内部 _STATE：0=ROTATE，-1=NONE）
-    const baseOnMouseMove = controls._onMouseMove.bind(controls)
-    controls._onMouseMove = (event) => {
-      const state = controls.keyState !== -1 ? controls.keyState : controls.state
-      if (state === 0 && !controls.noRotate) {
-        controls._moveCurr.copy(controls._getMouseOnCircle(event.pageX, event.pageY))
-        return
-      }
-      baseOnMouseMove(event)
-    }
-
     // 共享引用：点击轴球切换视角时，以当前轨道目标点为轴心
     viewHelper.center = controls.target
 
     animate()
   }
 
-  function onViewHelperPointerDown(event) {
-    if (!viewHelper || event.button !== 0) return
+  function onRotationStart(event) {
+    if (event.button !== 0 || event.pointerType === 'touch') return
+    event.stopImmediatePropagation()
     if (viewHelper.handleClick(event)) {
-      event.stopImmediatePropagation()
       markNeedsRender()
+      return
     }
+    if (viewHelper.animating) return
+    rotationDrag = { id: event.pointerId, x: event.clientX, y: event.clientY }
+    event.currentTarget.setPointerCapture(event.pointerId)
   }
 
-  // —— 旋转速度校准 ——
-  // 轨迹球把拖拽位移按 2/宽度 归一（y 轴另乘宽高比拉平两轴行程），满屏拖拽
-  // = 2 单位 = 2·rotateSpeed 弧度。π·(宽/高) 为与 OrbitControls 对齐的基准，
-  // 实测仍偏慢，统一乘 ROTATE_SPEED_GAIN 加快。
-  // 窗口尺寸变化时宽高比改变，需在 onResize 中重新调用
-  function syncRotateSpeed() {
-    if (!controls || container.clientHeight <= 0) return
-    controls.rotateSpeed = ROTATE_SPEED_GAIN * Math.PI * (container.clientWidth / container.clientHeight)
+  function onRotationMove(event) {
+    if (rotationDrag?.id !== event.pointerId) return
+    const dx = (event.clientX - rotationDrag.x) / Math.max(1, container.clientWidth)
+    const dy = (event.clientY - rotationDrag.y) / Math.max(1, container.clientHeight)
+    rotationDrag.x = event.clientX
+    rotationDrag.y = event.clientY
+
+    let angle
+    if (rotationAxis === 'free') {
+      angle = Math.hypot(dx, dy) * TURN_PER_FRACTION
+      dragAxis.set(-dy, -dx, 0).normalize().applyQuaternion(camera.quaternion)
+    } else {
+      angle = -(rotationAxis === 'x' ? dy : dx) * TURN_PER_FRACTION
+      dragAxis.copy(WORLD_AXES[rotationAxis])
+    }
+    if (angle === 0) return
+
+    // A shared rotation of the eye and up vector also allows roll when the eye lies on the axis.
+    rotation.setFromAxisAngle(dragAxis, angle)
+    cameraOffset.copy(camera.position).sub(controls.target).applyQuaternion(rotation)
+    camera.position.copy(controls.target).add(cameraOffset)
+    camera.up.applyQuaternion(rotation).normalize()
+    camera.quaternion.premultiply(rotation).normalize()
+    markNeedsRender()
+  }
+
+  function onRotationEnd(event) {
+    if (rotationDrag?.id === event.pointerId) rotationDrag = null
+  }
+
+  function setRotationAxis(axis) {
+    rotationAxis = axis
+    rotationDrag = null
+    if (controls) controls.noRotate = axis !== 'free'
   }
 
   function addPoints(newPoints) {
@@ -410,11 +418,7 @@ export function createRendererCore({ container, config, bufferManager, colorCalc
     camera.aspect = container.clientWidth / container.clientHeight
     camera.updateProjectionMatrix()
     renderer.setSize(container.clientWidth, container.clientHeight)
-    // 轨迹球依赖容器矩形映射拖拽坐标，尺寸变化后必须刷新；旋转速度系数按宽高比换算，需同步重算
-    if (controls) {
-      controls.handleResize()
-      syncRotateSpeed()
-    }
+    controls?.handleResize()
     markNeedsRender()
   }
 
@@ -444,8 +448,14 @@ export function createRendererCore({ container, config, bufferManager, colorCalc
       controls = null
     }
     if (renderer) {
-      renderer.domElement.removeEventListener('pointerdown', onViewHelperPointerDown)
+      const canvas = renderer.domElement
+      canvas.removeEventListener('pointerdown', onRotationStart)
+      canvas.removeEventListener('pointermove', onRotationMove)
+      canvas.removeEventListener('pointerup', onRotationEnd)
+      canvas.removeEventListener('pointercancel', onRotationEnd)
+      canvas.removeEventListener('lostpointercapture', onRotationEnd)
       renderer.dispose()
+      renderer.forceContextLoss()
       if (renderer.domElement && renderer.domElement.parentNode) {
         renderer.domElement.parentNode.removeChild(renderer.domElement)
       }
@@ -462,6 +472,7 @@ export function createRendererCore({ container, config, bufferManager, colorCalc
     resetPointCloud,
     setTargetFps,
     setPointSize,
+    setRotationAxis,
     markNeedsRender,
     isWebGLContextValid,
     onResize,

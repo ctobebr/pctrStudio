@@ -2,6 +2,7 @@
 // 算法端输出命名变化时，只需调整本文件顶部 RULES
 const fs = require('fs')
 const path = require('path')
+const { TOUR_MANIFEST } = require('./tourIO.cjs')
 
 const RULES = {
   // 点云产物扩展名（原始输入点云为 txt，故 txt 不计入算法产物）
@@ -280,6 +281,7 @@ function scanProject(rootPath) {
 
 /** 按文件扩展名归类目录树文件节点类型 */
 function classifyTreeFile(name) {
+  if (name.toLowerCase() === TOUR_MANIFEST) return 'tour'
   const ext = extOf(name)
   if (RULES.treeCloudExts.includes(ext)) return 'cloud'
   if (RULES.panoramaExts.includes(ext)) return 'image'
@@ -307,6 +309,7 @@ function buildDirNode(dirPath, remainDepth) {
   const byName = (a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true })
   dirs.sort(byName)
   files.sort(byName)
+  if (files.some(file => file.name.toLowerCase() === TOUR_MANIFEST)) node.hasTour = true
 
   for (const d of dirs) {
     const p = path.join(dirPath, d.name)

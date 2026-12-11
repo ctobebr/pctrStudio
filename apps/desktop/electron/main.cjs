@@ -6,6 +6,7 @@ const projectStore = require('./services/projectStore.cjs')
 const { runPipeline, cancelPipeline, isRunning } = require('./services/pipeline.cjs')
 const { parsePointCloudFile } = require('./services/plyIO.cjs')
 const { scanTree } = require('./services/artifactScanner.cjs')
+const { readProjectTour } = require('./services/tourIO.cjs')
 
 let mainWindow = null
 
@@ -88,6 +89,11 @@ function registerIpc() {
     const p = projectStore.getProject(projectId)
     if (!p) throw new Error('项目不存在（可能已被移除）')
     return scanTree(p.rootPath)
+  })
+  ipcMain.handle('projects:load-tour', (_e, projectId, selection) => {
+    const project = projectStore.getProject(projectId)
+    if (!project) throw new Error('项目不存在（可能已被移除）')
+    return readProjectTour(project.rootPath, selection)
   })
 
   ipcMain.handle('pipeline:run', async (_e, opts) => {

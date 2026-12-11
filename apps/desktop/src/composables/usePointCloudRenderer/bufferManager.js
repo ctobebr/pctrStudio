@@ -70,7 +70,8 @@ export function createBufferManager(config) {
     if (pointsGeometry) {
       pointsGeometry.dispose()
     }
-    createBuffers(Math.min(config.initialCapacity, config.maxPoints))
+    capacity = Math.min(config.initialCapacity, config.maxPoints)
+    createBuffers(capacity)
     currentPointCount = 0
   }
 

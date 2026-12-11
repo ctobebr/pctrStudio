@@ -31,7 +31,7 @@ let material = null
 let geometry = null
 let animationId = null
 let resizeObserver = null
-let currentUrl = ''
+let loadVersion = 0
 let wheelHandler = null
 
 function init() {
@@ -94,25 +94,30 @@ function animate() {
 
 function loadPano(panoPath) {
   if (!renderer) return
-  if (!panoPath) {
-    material.map = null
-    material.color.set(0x161b22)
-    material.needsUpdate = true
-    return
-  }
-  const url = localfileUrl(panoPath)
-  if (url === currentUrl) return
-  currentUrl = url
+  const request = ++loadVersion
+  material.map?.dispose()
+  material.map = null
+  material.color.set(0x161b22)
+  material.needsUpdate = true
   loading.value = true
   error.value = ''
 
   const loader = new THREE.TextureLoader()
   loader.load(
-    url,
+    `${localfileUrl(panoPath)}?reload=${props.reloadKey}`,
     (texture) => {
-      if (!material) return
+      if (request !== loadVersion) {
+        texture.dispose()
+        return
+      }
+      const ratio = texture.image.width / texture.image.height
+      if (Math.abs(ratio - 2) > 0.1) {
+        texture.dispose()
+        error.value = '请选择宽高比约为 2:1 的全景图'
+        loading.value = false
+        return
+      }
       texture.colorSpace = THREE.SRGBColorSpace
-      if (material.map) material.map.dispose()
       material.map = texture
       material.color.set(0xffffff)
       material.needsUpdate = true
@@ -120,6 +125,7 @@ function loadPano(panoPath) {
     },
     undefined,
     () => {
+      if (request !== loadVersion) return
       loading.value = false
       error.value = '全景图加载失败'
     },
@@ -127,11 +133,17 @@ function loadPano(panoPath) {
 }
 
 onMounted(() => {
-  init()
-  loadPano(props.panoPath)
+  try {
+    init()
+    loadPano(props.panoPath)
+  } catch (e) {
+    error.value = `无法打开全景浏览：${e.message}`
+    loading.value = false
+  }
 })
 
 onBeforeUnmount(() => {
+  loadVersion++
   if (animationId) cancelAnimationFrame(animationId)
   if (resizeObserver) resizeObserver.disconnect()
   if (controls) controls.dispose()
@@ -140,6 +152,7 @@ onBeforeUnmount(() => {
   if (geometry) geometry.dispose()
   if (renderer) {
     renderer.dispose()
+    renderer.forceContextLoss()
     if (renderer.domElement.parentNode) {
       renderer.domElement.parentNode.removeChild(renderer.domElement)
     }
@@ -152,11 +165,7 @@ onBeforeUnmount(() => {
   scene = null
 })
 
-watch(() => props.panoPath, (p) => loadPano(p))
-watch(() => props.reloadKey, () => {
-  currentUrl = ''
-  loadPano(props.panoPath)
-})
+watch([() => props.panoPath, () => props.reloadKey], () => loadPano(props.panoPath))
 </script>
 
 <style scoped>

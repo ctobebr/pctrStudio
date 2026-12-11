@@ -8,6 +8,17 @@
     <div v-else-if="empty" class="overlay empty">该节点暂无点云数据</div>
 
     <div class="toolbar">
+      <div v-if="loaded" class="rotation-modes" role="group" aria-label="点云旋转轴">
+        <button
+          v-for="mode in rotationModes"
+          :key="mode.id"
+          class="btn sm"
+          :title="mode.hint"
+          :aria-label="mode.hint"
+          :aria-pressed="rotationAxis === mode.id"
+          @click="chooseRotationAxis(mode.id)"
+        >{{ mode.label }}</button>
+      </div>
       <div v-if="loaded" class="size-ctrl" title="调整点大小；双击滑块或点 ⟲ 恢复默认">
         <span class="size-label">点大小</span>
         <input
@@ -54,6 +65,13 @@ const error = ref('')
 const empty = ref(false)
 const loaded = ref(false)
 const stats = ref({ count: 0, total: 0, truncated: false, hasColor: false })
+const rotationAxis = ref('free')
+const rotationModes = [
+  { id: 'free', label: '自由', hint: '自由旋转：拖动鼠标' },
+  { id: 'x', label: 'X', hint: '绕 X 轴旋转：上下拖动鼠标' },
+  { id: 'y', label: 'Y', hint: '绕 Y 轴旋转：左右拖动鼠标' },
+  { id: 'z', label: 'Z', hint: '绕 Z 轴旋转：左右拖动鼠标' },
+]
 
 const POINT_SIZE_STORAGE_KEY = 'ptcr.pointSize'
 
@@ -73,23 +91,33 @@ function resetPointSize() {
 
 let renderer = null
 let resizeObserver = null
+let viewBounds = null
+let loadVersion = 0
+
+function chooseRotationAxis(axis) {
+  rotationAxis.value = axis
+  renderer?.setRotationAxis(axis)
+}
 
 async function load() {
   if (!renderer || !props.cloudPath) return
+  const request = ++loadVersion
   loading.value = true
   error.value = ''
   empty.value = false
   loaded.value = false
   try {
     const cloud = await api.loadPointCloudFile(props.cloudPath)
+    if (request !== loadVersion) return
     renderer.resetPointCloud()
+    viewBounds = null
     if (!cloud || cloud.count === 0) {
       empty.value = true
-      loading.value = false
       return
     }
     renderer.addPointsFromArrays(cloud.positions, cloud.count, cloud.colors)
     renderer.fitCameraToBounds(cloud.bounds)
+    viewBounds = cloud.bounds
     stats.value = {
       count: cloud.count,
       total: cloud.total,
@@ -98,36 +126,38 @@ async function load() {
     }
     loaded.value = true
   } catch (e) {
-    error.value = `点云加载失败: ${e.message || e}`
+    if (request === loadVersion) error.value = `点云加载失败: ${e.message || e}`
   } finally {
-    loading.value = false
+    if (request === loadVersion) loading.value = false
   }
 }
 
 function resetView() {
-  if (loaded.value) {
-    load()
-  }
+  if (loaded.value && viewBounds) renderer.fitCameraToBounds(viewBounds)
 }
 
 onMounted(async () => {
-  renderer = usePointCloudRenderer(containerRef.value)
-  renderer.init()
-  // 应用用户上次保存的点大小偏好
-  renderer.setPointSize(pointSize.value)
-  resizeObserver = new ResizeObserver(() => renderer.onResize())
-  resizeObserver.observe(containerRef.value)
-  await load()
+  try {
+    renderer = usePointCloudRenderer(containerRef.value)
+    renderer.init()
+    renderer.setErrorHandler(e => { error.value = `点云渲染失败: ${e.message || e}` })
+    renderer.setPointSize(pointSize.value)
+    resizeObserver = new ResizeObserver(() => renderer?.onResize())
+    resizeObserver.observe(containerRef.value)
+    await load()
+  } catch (e) {
+    error.value = `无法打开点云渲染: ${e.message || e}`
+  }
 })
 
 onBeforeUnmount(() => {
+  loadVersion++
   if (resizeObserver) resizeObserver.disconnect()
   if (renderer) renderer.dispose()
   renderer = null
 })
 
-watch(() => props.cloudPath, () => load())
-watch(() => props.reloadKey, () => load())
+watch([() => props.cloudPath, () => props.reloadKey], load)
 
 // 拖动滑块实时调整点大小并记住偏好（setPointSize 仅改 uniform，开销可忽略）
 watch(pointSize, (v) => {
@@ -183,6 +213,14 @@ defineExpose({ load })
   display: flex;
   gap: 8px;
   z-index: 6;
+}
+.rotation-modes {
+  display: flex;
+  gap: 3px;
+}
+.rotation-modes .btn[aria-pressed='true'] {
+  color: var(--accent);
+  border-color: var(--accent);
 }
 /* 点大小滑块控件：与 .btn 同视觉规格（高度/底色/描边），并排不突兀 */
 .size-ctrl {

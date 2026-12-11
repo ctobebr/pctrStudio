@@ -19,6 +19,7 @@ export function usePointCloudRenderer(container, options = {}) {
     resetPointCloud: rendererCore.resetPointCloud,
     setTargetFps: rendererCore.setTargetFps,
     setPointSize: rendererCore.setPointSize,
+    setRotationAxis: rendererCore.setRotationAxis,
     onResize: rendererCore.onResize,
     markNeedsRender: rendererCore.markNeedsRender,
     fitCameraToBounds: rendererCore.fitCameraToBounds,

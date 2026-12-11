@@ -35,16 +35,19 @@
                 class="tree-node"
                 :class="{
                   active: isActive(row.node),
-                  'non-clickable': row.node.type === 'file' || row.node.type === 'more' || isBareDir(row.node),
+                  'non-clickable': !canSelect(row.node) && !hasChildren(row.node),
                 }"
                 :style="{ paddingLeft: `${8 + row.depth * 14}px` }"
                 :title="`${row.node.path}${row.node.size ? `（${formatSize(row.node.size)}）` : ''}`"
                 @click="onNodeClick(row.node)"
+                @keydown.right.prevent="setExpanded(row.node, true)"
+                @keydown.left.prevent="setExpanded(row.node, false)"
               >
                 <span
                   class="chevron"
                   v-if="hasChildren(row.node)"
                   v-html="expandedMap[row.node.path] ? SVG_CHEVRON_DOWN : SVG_CHEVRON_RIGHT"
+                  @click.stop="setExpanded(row.node, !expandedMap[row.node.path])"
                 ></span>
                 <span class="chevron" v-else></span>
                 <span class="node-icon" v-html="nodeIcon(row.node)"></span>
@@ -58,50 +61,30 @@
           </div>
         </aside>
 
-        <!-- 右侧展示区：左照片 / 右点云 -->
-        <section class="wb-view">
-          <div v-if="photoOpen" class="pane panel">
-            <div class="pane-head">
-              <span class="pane-title">照片</span>
-              <span class="pane-sub" :title="selectedImagePath">{{ selectedImageName }}</span>
+        <section class="wb-view panel">
+          <div class="pane-head">
+            <div class="view-modes" role="group" aria-label="浏览模式">
               <button
-                class="pane-btn"
-                :title="cloudOpen ? '关闭照片面板，放大点云渲染' : '恢复双栏'"
-                v-html="cloudOpen ? SVG_CLOSE : SVG_RESTORE"
-                @click="onPhotoPaneBtn"
-              ></button>
+                v-for="mode in viewModes"
+                :key="mode.id"
+                class="btn sm"
+                :aria-pressed="viewMode === mode.id"
+                @click="viewMode = mode.id"
+              >{{ mode.label }}</button>
             </div>
-            <div class="pane-body" @dblclick="openFullImage">
-              <PanoViewer v-if="imageKind === 'pano'" :pano-path="selectedImagePath" :reload-key="reloadKey" />
-              <div v-else-if="imageKind === 'normal'" class="photo-stage">
-                <img :src="activeImagePath ? localfileUrl(activeImagePath) : ''" draggable="false" @error="imageKind = 'error'" />
-              </div>
-              <div v-else-if="imageKind === 'loading'" class="pane-empty">照片加载中…</div>
-              <div v-else-if="imageKind === 'error'" class="pane-empty">照片加载失败</div>
-              <div v-else class="pane-empty">在左侧选择照片文件查看</div>
-              <div v-if="imageKind === 'normal'" class="photo-tip">双击放大查看</div>
-            </div>
+            <span class="pane-sub" :title="activePath">{{ activeName }}</span>
           </div>
-          <div v-if="cloudOpen" class="pane panel">
-            <div class="pane-head">
-              <span class="pane-title">点云渲染</span>
-              <span class="pane-sub" :title="selectedCloudPath">{{ selectedCloudName }}</span>
-              <button
-                class="pane-btn"
-                :title="photoOpen ? '关闭点云渲染面板，放大照片' : '恢复双栏'"
-                v-html="photoOpen ? SVG_CLOSE : SVG_RESTORE"
-                @click="onCloudPaneBtn"
-              ></button>
-            </div>
-            <div class="pane-body">
-              <PointCloudCanvas
-                v-if="selectedCloudPath"
-                :cloud-path="selectedCloudPath"
-                :label="selectedCloudName"
-                :reload-key="reloadKey"
-              />
-              <div v-else class="pane-empty">在左侧选择点云文件查看渲染</div>
-            </div>
+          <div class="pane-body">
+            <div v-if="!activePath" class="pane-empty">{{ activeMode.prompt }}</div>
+            <PanoViewer v-else-if="viewMode === 'pano'" :pano-path="activePath" :reload-key="reloadKey" />
+            <TourViewer
+              v-else-if="viewMode === 'tour'"
+              :key="`${activePath}:${reloadKey}`"
+              :project-id="id"
+              :source-path="activePath"
+              :reload-key="reloadKey"
+            />
+            <PointCloudCanvas v-else :cloud-path="activePath" :label="activeName" :reload-key="reloadKey" />
           </div>
         </section>
       </div>
@@ -131,9 +114,6 @@
           </div>
         </div>
       </footer>
-
-      <!-- 照片全屏放大 -->
-      <ImageViewer v-if="showFullImage" :src="localfileUrl(selectedImagePath)" @close="showFullImage = false" />
     </template>
   </div>
 </template>
@@ -141,10 +121,10 @@
 <script setup>
 import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
-import api, { errText, localfileUrl, formatSize } from '../api/ipc'
+import api, { errText, formatSize } from '../api/ipc'
 import PanoViewer from '../components/PanoViewer.vue'
 import PointCloudCanvas from '../components/PointCloudCanvas.vue'
-import ImageViewer from '../components/ImageViewer.vue'
+import TourViewer from '../components/TourViewer.vue'
 
 const props = defineProps({
   id: { type: String, required: true },
@@ -154,45 +134,23 @@ const router = useRouter()
 const project = ref(null)
 const loadError = ref('')
 const running = ref(false)
-// 递增触发双栏强制重载（重新扫描/算法完成后产物可能已更新）
+// 重新扫描或算法结束后，已选文件可能更新。
 const reloadKey = ref(0)
 
 // ===== 目录树 =====
 const tree = ref(null)
 const treeError = ref('')
 const expandedMap = reactive({})
-// 选中节点：照片与点云各自独立选中，互不影响（两个窗口可同时展示）
-const selectedImagePath = ref('')
-const selectedCloudPath = ref('')
-
-// ===== 照片查看 =====
-// '' 未选 | loading 加载判断中 | pano 球面全景 | normal 平面照片 | error 失败
-const imageKind = ref('')
-const showFullImage = ref(false)
-
-// ===== 双栏面板控制：关闭一侧后另一侧自动占满 =====
-const SVG_CLOSE = '<svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>'
-const SVG_RESTORE = '<svg viewBox="0 0 16 16"><rect x="1.8" y="3.5" width="5.2" height="9" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/><rect x="9" y="3.5" width="5.2" height="9" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>'
-const photoOpen = ref(true)
-const cloudOpen = ref(true)
-
-function onPhotoPaneBtn() {
-  if (cloudOpen.value) {
-    photoOpen.value = false
-  } else {
-    photoOpen.value = true
-    cloudOpen.value = true
-  }
-}
-
-function onCloudPaneBtn() {
-  if (photoOpen.value) {
-    cloudOpen.value = false
-  } else {
-    photoOpen.value = true
-    cloudOpen.value = true
-  }
-}
+const viewModes = [
+  { id: 'pano', label: '全景', prompt: '在左侧选择一张全景图（例如 panorama.png）' },
+  { id: 'tour', label: '全景漫游', prompt: '在左侧选择漫游文件夹或 tour.json' },
+  { id: 'cloud', label: '点云渲染', prompt: '在左侧选择点云文件（PLY 或 TXT）' },
+]
+const viewMode = ref('pano')
+const selectedPaths = reactive({ pano: '', tour: '', cloud: '' })
+const activeMode = computed(() => viewModes.find(mode => mode.id === viewMode.value))
+const activePath = computed(() => selectedPaths[viewMode.value])
+const activeName = computed(() => baseName(activePath.value))
 
 const steps = ref([])
 // 算法运行进度（由主进程解析 gpd 日志推算）：{stationIndex,stationCount,stage,stageLabel,percent}
@@ -205,11 +163,6 @@ let offEvent = null
 /** 目录节点是否有可展开子项（深度截断的目录不再展开） */
 function hasChildren(node) {
   return node.type === 'dir' && !node.depthLimited && Array.isArray(node.children) && node.children.length > 0
-}
-
-/** 无任何交互的目录（空目录/不可读/深度截断） */
-function isBareDir(node) {
-  return node.type === 'dir' && !hasChildren(node)
 }
 
 // ===== 树图标（VSCode 风格 SVG，文件统一形态、不做类型配色区分）=====
@@ -246,56 +199,23 @@ function baseName(path) {
   return parts[parts.length - 1]
 }
 
-const selectedImageName = computed(() => baseName(selectedImagePath.value))
-const selectedCloudName = computed(() => baseName(selectedCloudPath.value))
-
-/** 树节点是否处于选中态：照片/点云分别高亮各自选中的项 */
 function isActive(node) {
-  if (node.type === 'image') return node.path === selectedImagePath.value
-  if (node.type === 'cloud') return node.path === selectedCloudPath.value
-  return false
+  return node.path === activePath.value
 }
 
-const activeImagePath = computed(() => selectedImagePath.value)
-
-// 照片分流：宽高比 ≥ 1.9 视为等距柱状全景（球面查看），否则平面查看
-watch(activeImagePath, (p) => {
-  showFullImage.value = false
-  if (!p) {
-    imageKind.value = ''
-    return
-  }
-  imageKind.value = 'loading'
-  const img = new Image()
-  img.onload = () => {
-    if (activeImagePath.value !== p) return
-    const ratio = img.naturalWidth / Math.max(img.naturalHeight, 1)
-    imageKind.value = ratio >= 1.9 ? 'pano' : 'normal'
-  }
-  img.onerror = () => {
-    if (activeImagePath.value === p) imageKind.value = 'error'
-  }
-  img.src = localfileUrl(p)
-})
-
-function openFullImage() {
-  if (selectedImagePath.value && imageKind.value !== 'loading' && imageKind.value !== 'error') {
-    showFullImage.value = true
-  }
+function canSelect(node) {
+  if (viewMode.value === 'pano') return node.type === 'image'
+  if (viewMode.value === 'tour') return node.type === 'tour' || node.hasTour
+  return node.type === 'cloud'
 }
 
-// ===== 树交互 =====
+function setExpanded(node, expanded) {
+  if (hasChildren(node)) expandedMap[node.path] = expanded
+}
+
 function onNodeClick(node) {
-  if (node.type === 'dir') {
-    if (hasChildren(node)) expandedMap[node.path] = !expandedMap[node.path]
-    return
-  }
-  // 照片、点云各自更新对应窗口，互不影响
-  if (node.type === 'cloud') {
-    selectedCloudPath.value = node.path
-  } else if (node.type === 'image') {
-    selectedImagePath.value = node.path
-  }
+  if (canSelect(node)) selectedPaths[viewMode.value] = node.path
+  else setExpanded(node, !expandedMap[node.path])
 }
 
 function expandDefault(node, depth = 0) {
@@ -339,6 +259,7 @@ async function load() {
 async function rescan() {
   try {
     project.value = await api.rescanProject(props.id)
+    await loadTree()
     reloadKey.value++
     appendLog('已重新扫描项目产物')
   } catch (e) {
@@ -433,9 +354,8 @@ function clearLogs() {
 }
 
 watch(() => props.id, () => {
-  selectedImagePath.value = ''
-  selectedCloudPath.value = ''
-  imageKind.value = ''
+  viewMode.value = 'pano'
+  for (const mode of viewModes) selectedPaths[mode.id] = ''
   load()
 })
 
@@ -617,14 +537,8 @@ onBeforeUnmount(() => {
   line-height: 1.6;
 }
 
-/* ===== 右侧双栏 ===== */
+/* ===== 右侧浏览区 ===== */
 .wb-view {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  gap: 12px;
-}
-.pane {
   flex: 1;
   min-width: 0;
   display: flex;
@@ -654,28 +568,15 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   text-align: right;
 }
-.pane-btn {
-  width: 24px;
-  height: 24px;
+.view-modes {
+  display: flex;
   flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  padding: 0;
-  color: var(--text-faint);
-  border-radius: var(--radius-sm);
+  gap: 6px;
 }
-.pane-btn:hover {
-  background: var(--bg-panel-hover);
-  color: var(--text);
-}
-.pane-btn :deep(svg) {
-  width: 14px;
-  height: 14px;
-  display: block;
+.view-modes .btn[aria-pressed='true'] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: rgba(76, 141, 255, 0.12);
 }
 .pane-body {
   flex: 1;
@@ -692,28 +593,6 @@ onBeforeUnmount(() => {
   font-size: 13px;
   border: 1px dashed var(--border);
   border-radius: var(--radius);
-}
-.photo-stage {
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.photo-stage img {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-}
-.photo-tip {
-  position: absolute;
-  right: 16px;
-  bottom: 14px;
-  padding: 2px 10px;
-  border-radius: 10px;
-  background: rgba(13, 17, 23, 0.7);
-  color: var(--text-faint);
-  font-size: 11px;
-  pointer-events: none;
 }
 
 /* ===== 底部日志区 ===== */
